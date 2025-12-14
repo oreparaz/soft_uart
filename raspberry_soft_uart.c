@@ -3,6 +3,7 @@
 #include "queue.h"
 
 #include <linux/gpio.h> 
+#include <linux/gpio/consumer.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/ktime.h>
@@ -10,7 +11,7 @@
 #include <linux/tty_flip.h>
 #include <linux/version.h>
 
-static irq_handler_t handle_rx_start(unsigned int irq, void* device, struct pt_regs* registers);
+static irqreturn_t handle_rx_start(int irq, void* device);
 static enum hrtimer_restart handle_tx(struct hrtimer* timer);
 static enum hrtimer_restart handle_rx(struct hrtimer* timer);
 static void receive_character(unsigned char character);
@@ -21,9 +22,36 @@ static DEFINE_MUTEX(current_tty_mutex);
 static struct hrtimer timer_tx;
 static struct hrtimer timer_rx;
 static ktime_t period;
-static int gpio_tx = 0;
-static int gpio_rx = 0;
+static int gpio_tx = 17;
+static int gpio_rx = 27;
+static int gpio_base = 512;
+static int gpio_tx_global = 0;
+static int gpio_rx_global = 0;
+static struct gpio_desc* rx_desc = NULL;
+static int rx_irq = -1;
 static int rx_bit_index = -1;
+
+module_param(gpio_tx, int, 0);
+module_param(gpio_rx, int, 0);
+module_param(gpio_base, int, 0);
+
+static int resolve_gpio_global(unsigned int offset)
+{
+  int base = 0;
+  for (base = 0; base <= 2048; base++)
+  {
+    int candidate = base + offset;
+    if (!gpio_is_valid(candidate))
+    {
+      continue;
+    }
+    if (gpio_to_desc(candidate))
+    {
+      return candidate;
+    }
+  }
+  return -ENODEV;
+}
 
 /**
  * Initializes the Raspberry Soft UART infrastructure.
@@ -36,7 +64,7 @@ static int rx_bit_index = -1;
  */
 int raspberry_soft_uart_init(const int _gpio_tx, const int _gpio_rx)
 {
-  bool success = true;
+  int ret;
   
   mutex_init(&current_tty_mutex);
   
@@ -51,34 +79,113 @@ int raspberry_soft_uart_init(const int _gpio_tx, const int _gpio_rx)
   // Initializes the GPIO pins.
   gpio_tx = _gpio_tx;
   gpio_rx = _gpio_rx;
-    
-  success &= gpio_request(gpio_tx, "soft_uart_tx") == 0;
-  success &= gpio_direction_output(gpio_tx, 1) == 0;
+  gpio_tx_global = gpio_base + gpio_tx;
+  gpio_rx_global = gpio_base + gpio_rx;
+  rx_desc = NULL;
+  rx_irq = -1;
 
-  success &= gpio_request(gpio_rx, "soft_uart_rx") == 0;
-  success &= gpio_direction_input(gpio_rx) == 0;
-  
+  if (!gpio_is_valid(gpio_tx_global) || !gpio_to_desc(gpio_tx_global))
+  {
+    int resolved = resolve_gpio_global(gpio_tx);
+    if (resolved < 0)
+    {
+      printk(KERN_ALERT "soft_uart: failed to resolve TX GPIO number.\n");
+      return 0;
+    }
+    gpio_tx_global = resolved;
+  }
+
+  if (!gpio_is_valid(gpio_rx_global) || !gpio_to_desc(gpio_rx_global))
+  {
+    int resolved = resolve_gpio_global(gpio_rx);
+    if (resolved < 0)
+    {
+      printk(KERN_ALERT "soft_uart: failed to resolve RX GPIO number.\n");
+      return 0;
+    }
+    gpio_rx_global = resolved;
+  }
+
+  gpio_base = gpio_tx_global - gpio_tx;
+
+  ret = gpio_request(gpio_tx_global, "soft_uart_tx");
+  if (ret)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_request tx failed (%d).\n", ret);
+    return 0;
+  }
+
+  ret = gpio_direction_output(gpio_tx_global, 1);
+  if (ret)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_direction_output tx failed (%d).\n", ret);
+    goto err_free_tx;
+  }
+
+  ret = gpio_request(gpio_rx_global, "soft_uart_rx");
+  if (ret)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_request rx failed (%d).\n", ret);
+    goto err_free_tx;
+  }
+
+  ret = gpio_direction_input(gpio_rx_global);
+  if (ret)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_direction_input rx failed (%d).\n", ret);
+    goto err_free_rx;
+  }
+
+  rx_desc = gpio_to_desc(gpio_rx_global);
+  if (!rx_desc)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_to_desc rx failed.\n");
+    goto err_free_rx;
+  }
+
+  rx_irq = gpio_to_irq(gpio_rx_global);
+  if (rx_irq < 0)
+  {
+    printk(KERN_ALERT "soft_uart: gpio_to_irq failed (%d).\n", rx_irq);
+    goto err_free_rx;
+  }
+
   // Initializes the interruption.
-  success &= request_irq(
-    gpio_to_irq(gpio_rx),
-    (irq_handler_t) handle_rx_start,
+  ret = request_irq(
+    rx_irq,
+    handle_rx_start,
     IRQF_TRIGGER_FALLING,
     "soft_uart_irq_handler",
-    NULL) == 0;
-  disable_irq(gpio_to_irq(gpio_rx));
-    
-  return success;
+    NULL);
+  if (ret)
+  {
+    printk(KERN_ALERT "soft_uart: request_irq failed (%d).\n", ret);
+    goto err_free_rx;
+  }
+  disable_irq(rx_irq);
+
+  return 1;
+
+err_free_rx:
+  gpio_free(gpio_rx_global);
+err_free_tx:
+  gpio_free(gpio_tx_global);
+  rx_desc = NULL;
+  rx_irq = -1;
+  return 0;
 }
 
-/**
- * Finalizes the Raspberry Soft UART infrastructure.
- */
 int raspberry_soft_uart_finalize(void)
 {
-  free_irq(gpio_to_irq(gpio_rx), NULL);
-  gpio_set_value(gpio_tx, 0);
-  gpio_free(gpio_tx);
-  gpio_free(gpio_rx);
+  if (rx_irq >= 0)
+  {
+    free_irq(rx_irq, NULL);
+  }
+  gpio_set_value(gpio_tx_global, 0);
+  gpio_free(gpio_tx_global);
+  gpio_free(gpio_rx_global);
+  rx_desc = NULL;
+  rx_irq = -1;
   return 1;
 }
 
@@ -96,7 +203,10 @@ int raspberry_soft_uart_open(struct tty_struct* tty)
     current_tty = tty;
     initialize_queue(&queue_tx);
     success = 1;
-    enable_irq(gpio_to_irq(gpio_rx));
+    if (rx_irq >= 0)
+    {
+      enable_irq(rx_irq);
+    }
   }
   mutex_unlock(&current_tty_mutex);
   return success;
@@ -111,7 +221,10 @@ int raspberry_soft_uart_close(void)
   mutex_lock(&current_tty_mutex);
   if (current_tty != NULL)
   {
-    disable_irq(gpio_to_irq(gpio_rx));
+    if (rx_irq >= 0)
+    {
+      disable_irq(rx_irq);
+    }
     hrtimer_cancel(&timer_tx);
     hrtimer_cancel(&timer_rx);
     current_tty = NULL;
@@ -128,8 +241,12 @@ int raspberry_soft_uart_close(void)
  */
 int raspberry_soft_uart_set_baudrate(const int baudrate) 
 {
+  struct gpio_desc* desc = rx_desc;
   period = ktime_set(0, 1000000000/baudrate);
-  gpio_set_debounce(gpio_rx, 1000/baudrate/2);
+  if (desc)
+  {
+    gpiod_set_debounce(desc, 1000/baudrate/2);
+  }
   return 1;
 }
 
@@ -178,13 +295,13 @@ int raspberry_soft_uart_get_tx_queue_size(void)
  * If we are waiting for the RX start bit, then starts the RX timer. Otherwise,
  * does nothing.
  */
-static irq_handler_t handle_rx_start(unsigned int irq, void* device, struct pt_regs* registers)
+static irqreturn_t handle_rx_start(int irq, void* device)
 {
   if (rx_bit_index == -1)
   {
     hrtimer_start(&timer_rx, ktime_set(0, period / 2), HRTIMER_MODE_REL);
   }
-  return (irq_handler_t) IRQ_HANDLED;
+  return IRQ_HANDLED;
 }
 
 
@@ -204,7 +321,7 @@ static enum hrtimer_restart handle_tx(struct hrtimer* timer)
   {
     if (dequeue_character(&queue_tx, &character))
     {
-      gpio_set_value(gpio_tx, 0);
+      gpio_set_value(gpio_tx_global, 0);
       bit_index++;
       must_restart_timer = true;
     }
@@ -213,7 +330,7 @@ static enum hrtimer_restart handle_tx(struct hrtimer* timer)
   // Data bits.
   else if (0 <= bit_index && bit_index < 8)
   {
-    gpio_set_value(gpio_tx, 1 & (character >> bit_index));
+    gpio_set_value(gpio_tx_global, 1 & (character >> bit_index));
     bit_index++;
     must_restart_timer = true;
   }
@@ -221,7 +338,7 @@ static enum hrtimer_restart handle_tx(struct hrtimer* timer)
   // Stop bit.
   else if (bit_index == 8)
   {
-    gpio_set_value(gpio_tx, 1);
+    gpio_set_value(gpio_tx_global, 1);
     character = 0;
     bit_index = -1;
     must_restart_timer = get_queue_size(&queue_tx) > 0;
@@ -244,7 +361,7 @@ static enum hrtimer_restart handle_rx(struct hrtimer* timer)
 {
   ktime_t current_time = ktime_get();
   static unsigned int character = 0;
-  int bit_value = gpio_get_value(gpio_rx);
+  int bit_value = gpio_get_value(gpio_rx_global);
   enum hrtimer_restart result = HRTIMER_NORESTART;
   bool must_restart_timer = false;
   
